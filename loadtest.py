@@ -386,15 +386,19 @@ class LoadEngine:
         self._sem: Optional[asyncio.Semaphore] = None
         self._bucket: Optional[TokenBucket] = None
         self._breaker: Optional[CircuitBreaker] = None
-        self._client: Optional[httpx.AsyncClient] = None
+        self._clients: list = []
+        self._rr = 0
         self.scenario: Scenario = None
         self._static_headers: dict = {}
 
     # -- setup --
-    def _build_client(self) -> httpx.AsyncClient:
+    def _build_clients(self) -> list:
         a = self.args
-        limits = httpx.Limits(max_connections=a.concurrency,
-                              max_keepalive_connections=(0 if a.no_keepalive else a.concurrency))
+        nconn = a.connections if a.connections and a.connections > 0 else min(a.concurrency, 16)
+        nconn = max(1, nconn)
+        per_conn = max(1, math.ceil(a.concurrency / nconn))
+        limits = httpx.Limits(max_connections=per_conn,
+                             max_keepalive_connections=(0 if a.no_keepalive else per_conn))
         timeout = httpx.Timeout(a.timeout, connect=a.timeout, read=a.timeout,
                                 write=a.timeout, pool=a.timeout)
         h = {}
@@ -408,8 +412,9 @@ class LoadEngine:
             import base64
             h["Authorization"] = "Basic " + base64.b64encode(a.basic.encode()).decode()
         self._static_headers = h
-        return httpx.AsyncClient(http2=True, verify=(not a.insecure),
-                                 follow_redirects=a.follow, limits=limits, timeout=timeout)
+        return [httpx.AsyncClient(http2=True, verify=(not a.insecure),
+                                  follow_redirects=a.follow, limits=limits, timeout=timeout)
+                for _ in range(nconn)]
 
     def _make_headers(self, step_headers: dict) -> dict:
         h = dict(self._static_headers)
@@ -471,9 +476,11 @@ class LoadEngine:
 
     async def _do_request(self, method, url, headers, body, timeout) -> StepResult:
         t0 = time.perf_counter()
+        client = self._clients[self._rr % len(self._clients)]
+        self._rr += 1
         try:
-            resp = await self._client.request(method, url, headers=headers,
-                                              content=body, timeout=timeout)
+            resp = await client.request(method, url, headers=headers,
+                                        content=body, timeout=timeout)
             lat = time.perf_counter() - t0
             try:
                 text = resp.text
@@ -539,7 +546,13 @@ class LoadEngine:
     async def _worker(self, index: int) -> None:
         a = self.args
         if a.ramp_up and a.ramp_up > 0:
-            await asyncio.sleep(a.ramp_up * (index / max(1, a.concurrency)))
+            delay = a.ramp_up * (index / max(1, a.concurrency))
+            try:
+                await asyncio.wait_for(self.stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+            if self.stop.is_set():
+                return
         ctx: dict = {}
         nsteps = len(self.scenario.steps)
         while not self.stop.is_set():
@@ -570,7 +583,11 @@ class LoadEngine:
                 self._set_stop(f"circuit breaker tripped (error rate >= {a.max_errors}%)")
                 break
             if a.think_max and a.think_max > 0:
-                await asyncio.sleep(random.uniform(a.think_min, a.think_max))
+                try:
+                    await asyncio.wait_for(self.stop.wait(),
+                                           timeout=random.uniform(a.think_min, a.think_max))
+                except asyncio.TimeoutError:
+                    pass
 
     def _set_stop(self, reason: str) -> None:
         if not self.stop.is_set():
@@ -637,12 +654,13 @@ class LoadEngine:
             self._bucket = TokenBucket(a.rate, burst=a.rate)
         if a.max_errors and a.max_errors > 0:
             self._breaker = CircuitBreaker(a.max_errors, a.cb_window, a.cb_min_samples)
-        self._client = self._build_client()
+        self._clients = self._build_clients()
 
         print(f"loadtest.py v{VERSION}  —  scenario '{self.scenario.name}' "
               f"({len(self.scenario.steps)} step)")
-        print(f"concurrency={a.concurrency} rate={a.rate or '∞'}/s duration={a.duration or '—'}s "
-              f"total={a.total or '—'} ramp={a.ramp_up or 0}s keepalive={'off' if a.no_keepalive else 'on'}")
+        print(f"concurrency={a.concurrency} connections={len(self._clients)} rate={a.rate or '∞'}/s "
+              f"duration={a.duration or '—'}s total={a.total or '—'} ramp={a.ramp_up or 0}s "
+              f"keepalive={'off' if a.no_keepalive else 'on'}")
         print("Ctrl-C → graceful stop + summary\n")
 
         loop = asyncio.get_running_loop()
@@ -659,7 +677,8 @@ class LoadEngine:
         finally:
             if dash:
                 dash.cancel()
-            await self._client.aclose()
+            for c in self._clients:
+                await c.aclose()
 
         elapsed = time.perf_counter() - t0
         return self._summarize(elapsed)
@@ -934,6 +953,8 @@ def parse_args(argv=None):
 
     l = p.add_argument_group("load shape")
     l.add_argument("--concurrency", type=int, default=100)
+    l.add_argument("--connections", type=int, default=0,
+                   help="Parallel HTTP/2 connections (0 = auto = min(concurrency,16))")
     l.add_argument("--duration", type=float, default=0)
     l.add_argument("--total", type=int, default=0)
     l.add_argument("--rate", type=float, default=0, help="req/s token bucket (0=∞)")
@@ -1015,82 +1036,43 @@ PRESETS = {
 
 
 def interactive_wizard():
-    print(_c("\n  ╔══════════════════════════════════════════════════╗", "cy"))
-    print(_c("  ║     loadtest.py v" + VERSION + "  —  interactive setup     ║", "cy"))
-    print(_c("  ╚══════════════════════════════════════════════════╝\n", "cy"))
-    print(_c("  Authorized use only: run against systems you own or have\n  written permission to test.\n", "rd"))
+    print(_c("\n  ╔══════════════════════════════════════════════╗", "cy"))
+    print(_c("  ║   loadtest.py v" + VERSION + "   —   quick setup           ║", "cy"))
+    print(_c("  ╚══════════════════════════════════════════════╝", "cy"))
+    print(_c("  Authorized use only — your own or explicitly permitted systems.\n", "rd"))
 
     args = parse_args([])
-
-    print(_c("── Target ──", "b"))
-    args.url = _ask("Target URL", cast=str)
+    args.url = _ask("Target URL")
     if not args.url.startswith("http"):
         args.url = "https://" + args.url
-    args.method = _ask("HTTP method", default="GET", choices=["GET", "POST", "PUT", "DELETE", "PATCH"])
-    if args.method != "GET":
-        bf = _ask("Body file path (Enter to skip)", default="", cast=str)
-        if bf:
-            args.body_file = bf
-    if _ask_yn("Use a multi-step scenario JSON instead? (--config)", default=False):
-        args.config = _ask("Scenario JSON path", cast=str)
 
-    print("\n" + _c("── Load profile ──", "b"))
-    prof = _ask("Preset (gentle/balanced/burst/sweep/custom)", default="balanced",
-                choices=["gentle", "balanced", "burst", "sweep", "custom"])
-    if prof != "custom":
-        for k, v in PRESETS[prof].items():
-            setattr(args, k, v)
-    args.concurrency = _ask("Concurrency", default=args.concurrency, cast=int)
-    args.duration = _ask("Duration (seconds)", default=args.duration or 60, cast=float)
-    args.rate = _ask("Rate cap req/s (0 = unlimited)", default=args.rate, cast=float)
-    args.ramp_up = _ask("Ramp-up seconds (0 = instant)", default=args.ramp_up, cast=float)
-    args.total = _ask("Max total requests (0 = use duration)", default=0, cast=int)
+    preset = _ask("Preset gentle/balanced/burst/sweep", default="balanced",
+                  choices=["gentle", "balanced", "burst", "sweep"])
+    p = PRESETS[preset]
+    args.concurrency, args.rate, args.ramp_up = p["concurrency"], p["rate"], p["ramp_up"]
+    args.duration = _ask("Duration (seconds)", default=p["duration"], cast=float)
 
-    print("\n" + _c("── Realism / anti-self-block (authorized origin testing) ──", "b"))
-    args.cache_bust = _ask_yn("Cache-bust (force origin, bypass CDN cache)", default=True)
-    args.random_referer = _ask_yn("Randomize Referer", default=True)
-    args.rotate_xff = _ask_yn("Rotate X-Forwarded-For (avoid single-IP throttle)", default=False)
-    args.think_max = _ask("Max think-time between iterations, seconds (0 = none)",
-                          default=args.think_max, cast=float)
-    if args.think_max and args.think_max > 0:
-        args.think_min = _ask("Min think-time", default=round(args.think_max / 3, 2), cast=float)
+    if _ask_yn("Advanced options?", default=False):
+        args.concurrency = _ask("Concurrency", default=args.concurrency, cast=int)
+        args.rate = _ask("Rate cap req/s (0 = unlimited)", default=args.rate, cast=float)
+        args.connections = _ask("Parallel connections", default=min(args.concurrency, 16), cast=int)
+        args.no_keepalive = _ask_yn("Fresh connection per request?", default=False)
+        args.insecure = _ask_yn("Skip TLS verification?", default=True)
+        args.max_errors = _ask("Circuit breaker error%% threshold (0 = off)", default=0, cast=float)
 
-    print("\n" + _c("── Connection / TLS ──", "b"))
-    args.no_keepalive = _ask_yn("Fresh connection per request (no keep-alive)?", default=False)
-    args.timeout = _ask("Per-request timeout (s)", default=args.timeout, cast=float)
-    args.retries = _ask("Retries on transport error", default=args.retries, cast=int)
-    args.warmup = _ask("Warmup requests (excluded from stats)", default=args.warmup, cast=int)
-    args.insecure = _ask_yn("Skip TLS verification (for self-signed/broken certs)", default=False)
-    args.follow = _ask_yn("Follow redirects", default=False)
-
-    print("\n" + _c("── Safety / SLA ──", "b"))
-    args.max_errors = _ask("Circuit breaker: stop if error %% exceeds (0 = off)", default=args.max_errors, cast=float)
-    if args.max_errors:
-        args.cb_window = _ask("  breaker window (s)", default=args.cb_window, cast=float)
-    args.sla_p99 = _ask("SLA: fail if p99 ms exceeds (0 = off)", default=args.sla_p99, cast=float)
-    args.fail_on_error_rate = _ask("SLA: fail if error %% exceeds (0 = off)", default=args.fail_on_error_rate, cast=float)
-
-    print("\n" + _c("── Output ──", "b"))
-    if _ask_yn("Write HTML report?", default=True):
-        args.html = _ask("  HTML path", default="report.html")
-    if _ask_yn("Write CSV time-series?", default=False):
-        args.csv = _ask("  CSV path", default="ts.csv")
-    if _ask_yn("Write JSON summary?", default=False):
-        args.out = _ask("  JSON path", default="summary.json")
+    # sensible defaults so the quick path stays short
+    args.cache_bust = True
+    args.random_referer = True
+    args.insecure = getattr(args, "insecure", True)
     args.live = True
+    args.html = "report.html"
 
-    # confirmation
-    print("\n" + _c("── Confirm ──", "b"))
-    print(f"  target     : {args.url}" + (f"  (scenario: {args.config})" if args.config else ""))
-    print(f"  load       : conc={args.concurrency} rate={args.rate or '∞'}/s dur={args.duration}s ramp={args.ramp_up}s")
-    print(f"  realism    : cache_bust={args.cache_bust} referer={args.random_referer} xff={args.rotate_xff} think≤{args.think_max}s")
-    print(f"  safety     : breaker={args.max_errors or 'off'}% sla_p99={args.sla_p99 or 'off'}ms")
-    print(f"  tls        : verify={'off' if args.insecure else 'on'} keepalive={'off' if args.no_keepalive else 'on'}")
-    if not _ask_yn("I own or have written authorization to test this target — proceed?", default=False):
-        print(_c("\nAborted (authorization not confirmed).", "rd"))
-        sys.exit(2)
+    print(f"\n  → {args.url} | conc={args.concurrency} rate={args.rate or '∞'}/s "
+          f"dur={args.duration}s conn={args.connections or 'auto'} tls={'skip' if args.insecure else 'verify'}")
+    if not _ask_yn("  I have authorization to test this — run?", default=False):
+        print(_c("  Aborted.", "rd")); sys.exit(2)
     args.i_have_authorization = True
-    print(_c("\n▶ Starting load test… (Ctrl-C = graceful stop + summary)\n", "gr"))
+    print(_c("\n▶ Running… (Ctrl-C = graceful stop + summary)\n", "gr"))
     return args
 
 
